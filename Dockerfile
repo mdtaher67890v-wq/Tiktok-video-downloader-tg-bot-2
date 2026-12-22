@@ -5,5 +5,5 @@ COPY --from=denoland/deno:bin-2.5.0 /deno /usr/local/bin/deno
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py .
+COPY bot.py pro.onnx REALESRGAN_LICENSE ./
 CMD ["python", "bot.py"]

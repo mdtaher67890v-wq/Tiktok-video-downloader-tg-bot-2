@@ -1,6 +1,8 @@
 import asyncio, logging, os, re, sqlite3, tempfile, time, uuid
 from pathlib import Path
 
+import numpy as np
+import onnxruntime as ort
 import yt_dlp
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from dotenv import load_dotenv
@@ -30,7 +32,7 @@ TEXT = {
   "🎵 Send a video or audio file:\n"
   "• Convert to MP3, M4A, voice\n• Trim, normalize, speed 1.25x/0.8x\n"
   "• Bass boost, less vocals\n• Compress video\n\n"
-  "🖼 Send a picture:\n• Enhance, enhance + 2x size\n• Convert to JPG, PNG, WEBP, PDF\n"
+  "🖼 Send a picture:\n• 🚀 Pro Enhance (AI)\n• Enhance, enhance + 2x size\n• Convert to JPG, PNG, WEBP, PDF\n"
   "(Send it as a File to keep full quality)\n\n"
   "Max file: 20 MB\n/start - this menu\n/lang - change language"),
         "choose": "Choose an option:", "work": "⏳ Working...", "down": "⬇️ Downloading",
@@ -38,14 +40,15 @@ TEXT = {
         "big": "❌ Too large for Telegram. Try Compress or a shorter clip.",
         "limit": "⛔ Hourly limit reached. Try again later.", "old": "Expired. Send it again.",
         "trim": "Send start and end, e.g. 0:10 0:40", "bad": "Wrong format. Example: 0:10 0:40",
-        "what": "Send a link or a file."},
+        "what": "Send a link or a file.",
+        "pixels": "❌ The picture has too many pixels. Send a smaller one."},
  "bn": {"start": ("👋 আমি যা করতে পারি:\n\n"
   "📥 TikTok, YouTube, Instagram বা Facebook লিংক পাঠান:\n"
   "• ভিডিও, কমপ্রেস করা ভিডিও\n• MP3 320/128, M4A, ভয়েস মেসেজ\n\n"
   "🎵 ভিডিও বা অডিও ফাইল পাঠান:\n"
   "• MP3, M4A, ভয়েসে রূপান্তর\n• Trim, Normalize, স্পিড 1.25x/0.8x\n"
   "• Bass বাড়ানো, ভোকাল কমানো\n• ভিডিও কমপ্রেস\n\n"
-  "🖼 ছবি পাঠান:\n• ছবি পরিষ্কার করা, 2x বড় করা\n• JPG, PNG, WEBP, PDF-এ রূপান্তর\n"
+  "🖼 ছবি পাঠান:\n• 🚀 Pro Enhance (AI)\n• ছবি পরিষ্কার করা, 2x বড় করা\n• JPG, PNG, WEBP, PDF-এ রূপান্তর\n"
   "(পুরো কোয়ালিটির জন্য File হিসেবে পাঠান)\n\n"
   "সর্বোচ্চ ফাইল: 20 MB\n/start - এই মেনু\n/lang - ভাষা বদলান"),
         "choose": "একটি অপশন বেছে নিন:", "work": "⏳ কাজ চলছে...", "down": "⬇️ ডাউনলোড হচ্ছে",
@@ -53,7 +56,8 @@ TEXT = {
         "big": "❌ ফাইলটি খুব বড়। Compress বা ছোট ক্লিপ চেষ্টা করুন।",
         "limit": "⛔ ঘণ্টার সীমা শেষ। পরে চেষ্টা করুন।", "old": "মেয়াদ শেষ। আবার পাঠান।",
         "trim": "শুরু ও শেষ সময় পাঠান, যেমন 0:10 0:40", "bad": "ভুল ফরম্যাট। উদাহরণ: 0:10 0:40",
-        "what": "একটি লিংক বা ফাইল পাঠান।"},
+        "what": "একটি লিংক বা ফাইল পাঠান।",
+        "pixels": "❌ ছবির রেজোলিউশন খুব বেশি। ছোট ছবি পাঠান।"},
 }
 
 DATA.mkdir(parents=True, exist_ok=True)
@@ -94,17 +98,49 @@ ACTIONS = {
     "novoc": ("🎤 Less vocals", "mp3", af("aformat=channel_layouts=stereo,pan=stereo|c0=c0-c1|c1=c1-c0")),
 }
 
-IMAGES = {"enh": ("✨ Enhance", "jpg"), "x2": ("🔍 Enhance 2x", "jpg"), "jpg": ("JPG", "jpg"),
+IMAGES = {"pro": ("🚀 Pro Enhance", "jpg"), "enh": ("✨ Enhance", "jpg"), "x2": ("🔍 Enhance 2x", "jpg"), "jpg": ("JPG", "jpg"),
           "png": ("PNG", "png"), "webp": ("WEBP", "webp"), "pdf": ("PDF", "pdf")}
+
+PRO = None
+
+class TooManyPixels(Exception):
+    pass
+
+def pro_enhance(rgb):
+    """Real-ESRGAN x4, processed in tiles to save memory."""
+    global PRO
+    if PRO is None:
+        PRO = ort.InferenceSession(str(Path(__file__).with_name("pro.onnx")),
+                                   providers=["CPUExecutionProvider"])
+    scale = min(1.0, (1_500_000 / (rgb.width * rgb.height)) ** 0.5)
+    if scale < 1:
+        rgb = rgb.resize((int(rgb.width * scale), int(rgb.height * scale)), Image.LANCZOS)
+    src = np.asarray(rgb, np.float32) / 255
+    h, w = src.shape[:2]
+    out = np.zeros((h * 4, w * 4, 3), np.uint8)
+    tile, pad = 256, 10
+    for y in range(0, h, tile):
+        for x in range(0, w, tile):
+            top, left = max(y - pad, 0), max(x - pad, 0)
+            part = src[top:y + tile + pad, left:x + tile + pad]
+            res = PRO.run(None, {"input": part.transpose(2, 0, 1)[None]})[0][0]
+            res = (res.transpose(1, 2, 0).clip(0, 1) * 255).round().astype(np.uint8)
+            th, tw = min(tile, h - y) * 4, min(tile, w - x) * 4
+            oy, ox = (y - top) * 4, (x - left) * 4
+            out[y * 4:y * 4 + th, x * 4:x * 4 + tw] = res[oy:oy + th, ox:ox + tw]
+    return Image.fromarray(out)
 
 def edit_image(source, target, action):
     with Image.open(source) as original:
         limit = 6_000_000 if action == "x2" else 25_000_000
         if original.width * original.height > limit:
-            raise ValueError("Image has too many pixels")
+            raise TooManyPixels
         img = ImageOps.exif_transpose(original).convert("RGBA")
     alpha = img.getchannel("A")
     rgb = img.convert("RGB")
+    if action == "pro":
+        rgb = pro_enhance(rgb)
+        alpha = alpha.resize(rgb.size, Image.LANCZOS)
     if action in ("enh", "x2"):
         if action == "x2":
             size = (rgb.width * 2, rgb.height * 2)
@@ -138,6 +174,8 @@ async def run_image(message, context, uid, job, action):
                     return
                 await message.reply_document(target, write_timeout=300)
         await status.delete()
+    except TooManyPixels:
+        await status.edit_text(t(uid, "pixels"))
     except Exception:
         log.exception("Image job failed")
         await status.edit_text(t(uid, "fail"))
