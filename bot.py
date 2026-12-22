@@ -2,6 +2,7 @@ import asyncio, logging, os, re, sqlite3, tempfile, time, uuid
 from pathlib import Path
 
 import yt_dlp
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -23,14 +24,30 @@ JOBS = asyncio.Semaphore(2)
 HITS = {}
 
 TEXT = {
- "en": {"start": "👋 Send a TikTok, YouTube, Instagram or Facebook link, or a video/audio file (max 20 MB).\n/lang to change language",
+ "en": {"start": ("👋 What I can do:\n\n"
+  "📥 Send a TikTok, YouTube, Instagram or Facebook link:\n"
+  "• Video, compressed video\n• MP3 320/128, M4A, voice message\n\n"
+  "🎵 Send a video or audio file:\n"
+  "• Convert to MP3, M4A, voice\n• Trim, normalize, speed 1.25x/0.8x\n"
+  "• Bass boost, less vocals\n• Compress video\n\n"
+  "🖼 Send a picture:\n• Enhance, enhance + 2x size\n• Convert to JPG, PNG, WEBP, PDF\n"
+  "(Send it as a File to keep full quality)\n\n"
+  "Max file: 20 MB\n/start - this menu\n/lang - change language"),
         "choose": "Choose an option:", "work": "⏳ Working...", "down": "⬇️ Downloading",
         "fail": "❌ Failed. The content may be private, blocked or unsupported.",
         "big": "❌ Too large for Telegram. Try Compress or a shorter clip.",
         "limit": "⛔ Hourly limit reached. Try again later.", "old": "Expired. Send it again.",
         "trim": "Send start and end, e.g. 0:10 0:40", "bad": "Wrong format. Example: 0:10 0:40",
         "what": "Send a link or a file."},
- "bn": {"start": "👋 TikTok, YouTube, Instagram বা Facebook লিংক, অথবা ভিডিও/অডিও ফাইল পাঠান (সর্বোচ্চ 20 MB)।\nভাষা বদলাতে /lang",
+ "bn": {"start": ("👋 আমি যা করতে পারি:\n\n"
+  "📥 TikTok, YouTube, Instagram বা Facebook লিংক পাঠান:\n"
+  "• ভিডিও, কমপ্রেস করা ভিডিও\n• MP3 320/128, M4A, ভয়েস মেসেজ\n\n"
+  "🎵 ভিডিও বা অডিও ফাইল পাঠান:\n"
+  "• MP3, M4A, ভয়েসে রূপান্তর\n• Trim, Normalize, স্পিড 1.25x/0.8x\n"
+  "• Bass বাড়ানো, ভোকাল কমানো\n• ভিডিও কমপ্রেস\n\n"
+  "🖼 ছবি পাঠান:\n• ছবি পরিষ্কার করা, 2x বড় করা\n• JPG, PNG, WEBP, PDF-এ রূপান্তর\n"
+  "(পুরো কোয়ালিটির জন্য File হিসেবে পাঠান)\n\n"
+  "সর্বোচ্চ ফাইল: 20 MB\n/start - এই মেনু\n/lang - ভাষা বদলান"),
         "choose": "একটি অপশন বেছে নিন:", "work": "⏳ কাজ চলছে...", "down": "⬇️ ডাউনলোড হচ্ছে",
         "fail": "❌ ব্যর্থ হয়েছে। কনটেন্টটি প্রাইভেট, ব্লকড বা অসমর্থিত হতে পারে।",
         "big": "❌ ফাইলটি খুব বড়। Compress বা ছোট ক্লিপ চেষ্টা করুন।",
@@ -76,6 +93,63 @@ ACTIONS = {
     "bass": ("🥁 Bass", "mp3", af("bass=g=8,alimiter")),
     "novoc": ("🎤 Less vocals", "mp3", af("aformat=channel_layouts=stereo,pan=stereo|c0=c0-c1|c1=c1-c0")),
 }
+
+IMAGES = {"enh": ("✨ Enhance", "jpg"), "x2": ("🔍 Enhance 2x", "jpg"), "jpg": ("JPG", "jpg"),
+          "png": ("PNG", "png"), "webp": ("WEBP", "webp"), "pdf": ("PDF", "pdf")}
+
+def edit_image(source, target, action):
+    with Image.open(source) as original:
+        limit = 6_000_000 if action == "x2" else 25_000_000
+        if original.width * original.height > limit:
+            raise ValueError("Image has too many pixels")
+        img = ImageOps.exif_transpose(original).convert("RGBA")
+    alpha = img.getchannel("A")
+    rgb = img.convert("RGB")
+    if action in ("enh", "x2"):
+        if action == "x2":
+            size = (rgb.width * 2, rgb.height * 2)
+            rgb, alpha = rgb.resize(size, Image.LANCZOS), alpha.resize(size, Image.LANCZOS)
+        rgb = ImageOps.autocontrast(rgb, cutoff=0.5, preserve_tone=True)
+        rgb = ImageEnhance.Color(rgb).enhance(1.1)
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=2, percent=100, threshold=3))
+    if target.suffix in (".png", ".webp"):
+        rgb.putalpha(alpha)
+    elif target.suffix in (".jpg", ".pdf"):
+        white = Image.new("RGB", rgb.size, "white")
+        white.paste(rgb, mask=alpha)
+        rgb = white
+    rgb.save(target, quality=95)
+
+async def run_image(message, context, uid, job, action):
+    if not allowed(uid):
+        await message.reply_text(t(uid, "limit"))
+        return
+    status = await message.reply_text(t(uid, "work"))
+    try:
+        async with JOBS:
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp, "input")
+                tg = await context.bot.get_file(job["file_id"])
+                await tg.download_to_drive(source, read_timeout=300)
+                target = Path(tmp, f"{job['name']}_{action}.{IMAGES[action][1]}")
+                await asyncio.to_thread(edit_image, source, target, action)
+                if target.stat().st_size > MAX_OUT:
+                    await status.edit_text(t(uid, "big"))
+                    return
+                await message.reply_document(target, write_timeout=300)
+        await status.delete()
+    except Exception:
+        log.exception("Image job failed")
+        await status.edit_text(t(uid, "fail"))
+
+async def on_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m, uid = update.message, update.effective_user.id
+    media = m.photo[-1] if m.photo else m.document
+    if (media.file_size or 0) > MAX_IN:
+        await m.reply_text(t(uid, "big"))
+        return
+    name = re.sub(r"[^\w-]+", "_", Path(getattr(media, "file_name", None) or "photo").stem)[:50]
+    await offer(m, context, uid, {"file_id": media.file_id, "name": name}, list(IMAGES))
 
 async def ffmpeg(source, target, args, trim=None):
     cut = ["-ss", str(trim[0]), "-to", str(trim[1])] if trim else []
@@ -165,7 +239,7 @@ async def offer(message, context, uid, job, actions):
     jobs[key] = job
     while len(jobs) > 20:
         jobs.pop(next(iter(jobs)))
-    buttons = [Btn(ACTIONS[a][0], callback_data=f"j:{key}:{a}") for a in actions]
+    buttons = [Btn((ACTIONS.get(a) or IMAGES[a])[0], callback_data=f"j:{key}:{a}") for a in actions]
     await message.reply_text(t(uid, "choose"), reply_markup=Kb(
         [buttons[i:i + 3] for i in range(0, len(buttons), 3)]))
 
@@ -223,6 +297,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "trim":
         context.user_data["trim"] = job
         await q.message.reply_text(t(uid, "trim"))
+    elif action in IMAGES:
+        await run_image(q.message, context, uid, job, action)
     else:
         await run(q.message, context, uid, job, action)
 
@@ -267,6 +343,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(j|lang):"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE |
                                    filters.ANIMATION | filters.Document.VIDEO | filters.Document.AUDIO, on_media))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Bot started")
     app.run_polling()
