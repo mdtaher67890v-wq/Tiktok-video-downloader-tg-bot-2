@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 import yt_dlp
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -23,6 +23,7 @@ MAX_IN, MAX_OUT = 20 * 1024 * 1024, 50 * 1024 * 1024
 LINK = re.compile(r"https?://(?:[\w-]+\.)?(?:tiktok\.com|youtube\.com|youtu\.be|"
                   r"instagram\.com|facebook\.com|fb\.watch)/\S+", re.I)
 JOBS = asyncio.Semaphore(2)
+PICTURES = asyncio.Semaphore(1)  # one picture at a time to limit memory
 HITS = {}
 
 TEXT = {
@@ -32,7 +33,7 @@ TEXT = {
   "🎵 Send a video or audio file:\n"
   "• Convert to MP3, M4A, voice\n• Trim, normalize, speed 1.25x/0.8x\n"
   "• Bass boost, less vocals\n• Compress video\n\n"
-  "🖼 Send a picture:\n• 🚀 Pro Enhance (AI)\n• Enhance, enhance + 2x size\n• Convert to JPG, PNG, WEBP, PDF\n"
+  "🖼 Send a picture:\n• 🚀 Pro Enhance (AI)\n• ✂️ Remove background (AI)\n• Enhance, enhance + 2x size\n• Convert to JPG, PNG, WEBP, PDF\n"
   "(Send it as a File to keep full quality)\n\n"
   "Max file: 20 MB\n/start - this menu\n/lang - change language"),
         "choose": "Choose an option:", "work": "⏳ Working...", "down": "⬇️ Downloading",
@@ -48,7 +49,7 @@ TEXT = {
   "🎵 ভিডিও বা অডিও ফাইল পাঠান:\n"
   "• MP3, M4A, ভয়েসে রূপান্তর\n• Trim, Normalize, স্পিড 1.25x/0.8x\n"
   "• Bass বাড়ানো, ভোকাল কমানো\n• ভিডিও কমপ্রেস\n\n"
-  "🖼 ছবি পাঠান:\n• 🚀 Pro Enhance (AI)\n• ছবি পরিষ্কার করা, 2x বড় করা\n• JPG, PNG, WEBP, PDF-এ রূপান্তর\n"
+  "🖼 ছবি পাঠান:\n• 🚀 Pro Enhance (AI)\n• ✂️ ব্যাকগ্রাউন্ড মুছে ফেলা (AI)\n• ছবি পরিষ্কার করা, 2x বড় করা\n• JPG, PNG, WEBP, PDF-এ রূপান্তর\n"
   "(পুরো কোয়ালিটির জন্য File হিসেবে পাঠান)\n\n"
   "সর্বোচ্চ ফাইল: 20 MB\n/start - এই মেনু\n/lang - ভাষা বদলান"),
         "choose": "একটি অপশন বেছে নিন:", "work": "⏳ কাজ চলছে...", "down": "⬇️ ডাউনলোড হচ্ছে",
@@ -98,20 +99,16 @@ ACTIONS = {
     "novoc": ("🎤 Less vocals", "mp3", af("aformat=channel_layouts=stereo,pan=stereo|c0=c0-c1|c1=c1-c0")),
 }
 
-IMAGES = {"pro": ("🚀 Pro Enhance", "jpg"), "enh": ("✨ Enhance", "jpg"), "x2": ("🔍 Enhance 2x", "jpg"), "jpg": ("JPG", "jpg"),
+IMAGES = {"pro": ("🚀 Pro Enhance", "jpg"), "nobg": ("✂️ Remove BG", "png"), "enh": ("✨ Enhance", "jpg"), "x2": ("🔍 Enhance 2x", "jpg"), "jpg": ("JPG", "jpg"),
           "png": ("PNG", "png"), "webp": ("WEBP", "webp"), "pdf": ("PDF", "pdf")}
 
-PRO = None
 
 class TooManyPixels(Exception):
     pass
 
 def pro_enhance(rgb):
     """Real-ESRGAN x4, processed in tiles to save memory."""
-    global PRO
-    if PRO is None:
-        PRO = ort.InferenceSession(str(Path(__file__).with_name("pro.onnx")),
-                                   providers=["CPUExecutionProvider"])
+    model = load_model("pro.onnx")
     scale = min(1.0, (1_500_000 / (rgb.width * rgb.height)) ** 0.5)
     if scale < 1:
         rgb = rgb.resize((int(rgb.width * scale), int(rgb.height * scale)), Image.LANCZOS)
@@ -123,12 +120,28 @@ def pro_enhance(rgb):
         for x in range(0, w, tile):
             top, left = max(y - pad, 0), max(x - pad, 0)
             part = src[top:y + tile + pad, left:x + tile + pad]
-            res = PRO.run(None, {"input": part.transpose(2, 0, 1)[None]})[0][0]
+            res = model.run(None, {"input": part.transpose(2, 0, 1)[None]})[0][0]
             res = (res.transpose(1, 2, 0).clip(0, 1) * 255).round().astype(np.uint8)
             th, tw = min(tile, h - y) * 4, min(tile, w - x) * 4
             oy, ox = (y - top) * 4, (x - left) * 4
             out[y * 4:y * 4 + th, x * 4:x * 4 + tw] = res[oy:oy + th, ox:ox + tw]
     return Image.fromarray(out)
+
+def load_model(name):
+    opts = ort.SessionOptions()
+    opts.enable_cpu_mem_arena = False  # give memory back after each job
+    return ort.InferenceSession(str(Path(__file__).with_name(name)), opts,
+                                providers=["CPUExecutionProvider"])
+
+def remove_background(rgb):
+    """Silueta (U-2-Net) cut-out. Returns a mask: white = keep, black = remove."""
+    model = load_model("silueta.onnx")  # loaded per job to save memory
+    src = np.asarray(rgb.resize((320, 320), Image.LANCZOS), np.float32)
+    src = src / max(src.max(), 1)
+    src = (src - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
+    pred = model.run(None, {model.get_inputs()[0].name: src.transpose(2, 0, 1)[None].astype(np.float32)})[0][0, 0]
+    pred = (pred - pred.min()) / max(float(pred.max() - pred.min()), 1e-6)
+    return Image.fromarray((pred * 255).astype(np.uint8)).resize(rgb.size, Image.LANCZOS)
 
 def edit_image(source, target, action):
     with Image.open(source) as original:
@@ -141,6 +154,9 @@ def edit_image(source, target, action):
     if action == "pro":
         rgb = pro_enhance(rgb)
         alpha = alpha.resize(rgb.size, Image.LANCZOS)
+    if action == "nobg":
+        rgb.thumbnail((4000, 4000), Image.LANCZOS)  # keeps the PNG under Telegram's limit
+        alpha = ImageChops.multiply(alpha.resize(rgb.size, Image.LANCZOS), remove_background(rgb))
     if action in ("enh", "x2"):
         if action == "x2":
             size = (rgb.width * 2, rgb.height * 2)
@@ -162,7 +178,7 @@ async def run_image(message, context, uid, job, action):
         return
     status = await message.reply_text(t(uid, "work"))
     try:
-        async with JOBS:
+        async with PICTURES:
             with tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp, "input")
                 tg = await context.bot.get_file(job["file_id"])

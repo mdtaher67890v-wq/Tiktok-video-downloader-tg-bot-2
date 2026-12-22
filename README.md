@@ -1,7 +1,8 @@
 # Downloader + Audio + Picture Tools Telegram Bot
 
 Downloads from TikTok, YouTube, Instagram and Facebook, converts audio and video,
-and edits pictures. "Pro Enhance" uses a Real-ESRGAN model (`pro.onnx`), see `REALESRGAN_LICENSE`.
+and edits pictures. "Remove BG" uses the Silueta (U-2-Net) model from the
+[rembg](https://github.com/danielgatis/rembg) project; Docker downloads it during the build. "Pro Enhance" uses a Real-ESRGAN model (`pro.onnx`), see `REALESRGAN_LICENSE`.
 
 ## 1. Upload to GitHub
 1. Unzip.
@@ -25,13 +26,15 @@ No public domain or port is needed (the bot uses polling).
 Run only one copy of the bot per token.
 
 ## Memory
-A large Pro Enhance job peaked at about 470 MB in testing and two can run at once,
-so give the service at least 1 GB of RAM. Railway's Free plan caps a service at 0.5 GB,
-which can crash on large pictures; use Hobby (or the Trial, 1 GB).
+Running background removal and Pro Enhance repeatedly on 12 MP photos peaked at about 810 MB
+in testing. Pictures are processed one at a time. Use at least 1 GB of RAM; video jobs running
+at the same time need more, so 2 GB is safer. Railway's Free plan (0.5 GB) is not enough.
 
 ## Admin commands
 `/stats`, `/broadcast message`
 
 ## Run locally
 Install FFmpeg and Deno, then `pip install -r requirements.txt`, copy `.env.example` to `.env`,
-and `python bot.py`.
+download
+[silueta.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx)
+next to `bot.py`, and `python bot.py`.
